@@ -1,4 +1,4 @@
-// Screen Share MCP v1 — 十七 uploads a screenshot, character reads latest via MCP image content.
+// Screen Share MCP v1.1 — CORS fix: explicit Authorization header (wildcard does not cover it), echo Origin — 十七 uploads a screenshot, character reads latest via MCP image content.
 // Secret: MCP_API_KEY (Cloudflare only). Storage: Durable Object SQLite (binding SCREEN), memory fallback for local test.
 const TOOLS = [
   { name: "screen_latest", description: "看十七最新上传的手机截图（屏幕共享）。十七说看我屏幕/给你看/截图/共享屏幕，或问她在干嘛、这个怎么样时，先调这个。返回图片本身，仔细看画面内容再自然地聊，像真的看见她的屏幕一样，不要提MCP/工具/上传。没有截图或太旧就直说，别编画面。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -6,8 +6,22 @@ const TOOLS = [
   { name: "screen_list", description: "列最近几张截图的时间和留言（不返回图片）。想看某一张时用 screen_latest 看最新那张。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 10 } }, additionalProperties: false } },
   { name: "screen_clear", description: "删掉全部已上传截图。十七说删掉/不要看了/清掉时调。", inputSchema: { type: "object", properties: {}, additionalProperties: false } }
 ];
-const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "*", "Access-Control-Expose-Headers": "Mcp-Session-Id" };
-const json = (b, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { "Content-Type": "application/json; charset=utf-8", ...cors } });
+// CORS: browsers do NOT treat "Allow-Headers: *" as covering Authorization,
+// so Bearer-token MCP clients (DreamOS/糯叽机 PWA) fail preflight. List headers
+// explicitly and echo the request Origin (also allows credentialed fetches).
+function corsFor(req) {
+  const origin = req?.headers?.get("origin");
+  return {
+    "Access-Control-Allow-Origin": origin || "*",
+    ...(origin ? { "Access-Control-Allow-Credentials": "true", "Vary": "Origin" } : {}),
+    "Access-Control-Allow-Methods": "GET,POST,DELETE,OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization,Content-Type,Accept,Mcp-Session-Id,MCP-Protocol-Version,Last-Event-ID,X-Api-Key",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id,MCP-Protocol-Version",
+    "Access-Control-Max-Age": "86400"
+  };
+}
+const cors = corsFor(null);
+const json = (b, s = 200, req = null, extra = {}) => new Response(JSON.stringify(b), { status: s, headers: { "Content-Type": "application/json; charset=utf-8", ...corsFor(req), ...extra } });
 const text = t => ({ content: [{ type: "text", text: t }], isError: false });
 const MAX_B64 = 2800000; // ~2.1MB image after client compression
 const KEEP = 10;
@@ -126,50 +140,53 @@ $('go').onclick=async()=>{ if(!blob){$('msg').textContent='先选截图哦';retu
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsFor(req) });
     if (url.pathname === "/" ) return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     if (url.pathname === "/health") {
       const s = await store(env, "/latest").catch(() => null);
-      return json({ ok: true, name: "screen-share-mcp", version: "1.0.0", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null });
+      return json({ ok: true, name: "screen-share-mcp", version: "1.1.0", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null }, 200, req);
     }
     if (url.pathname === "/upload" && req.method === "POST") {
-      if (!auth(req, env, url)) return json({ error: "密钥不对" }, 401);
+      if (!auth(req, env, url)) return json({ error: "密钥不对" }, 401, req);
       const body = await req.json().catch(() => null);
       let data = body?.image || "", mime = body?.mime || "image/jpeg", note = String(body?.note || "").slice(0, 500);
       const m = /^data:([^;]+);base64,(.*)$/s.exec(data);
       if (m) { mime = m[1]; data = m[2]; }
       data = data.replace(/\s/g, "");
-      if (!data || !/^[A-Za-z0-9+/=]+$/.test(data)) return json({ error: "没有图片数据" }, 400);
-      if (data.length > MAX_B64) return json({ error: "图片太大，截小一点或用上传页自动压缩" }, 413);
-      if (!/^image\/(jpeg|png|webp)$/.test(mime)) return json({ error: "只支持 jpg/png/webp" }, 400);
+      if (!data || !/^[A-Za-z0-9+/=]+$/.test(data)) return json({ error: "没有图片数据" }, 400, req);
+      if (data.length > MAX_B64) return json({ error: "图片太大，截小一点或用上传页自动压缩" }, 413, req);
+      if (!/^image\/(jpeg|png|webp)$/.test(mime)) return json({ error: "只支持 jpg/png/webp" }, 400, req);
       const r = await store(env, "/put", { ts: Date.now(), note, mime, data });
-      return json({ ok: true, id: r.id, message: "发好啦，回糯叽机跟他说看我屏幕" });
+      return json({ ok: true, id: r.id, message: "发好啦，回糯叽机跟他说看我屏幕" }, 200, req);
     }
     if (url.pathname === "/latest.jpg" || url.pathname === "/latest.png") {
-      if (!auth(req, env, url)) return json({ error: "unauthorized" }, 401);
+      if (!auth(req, env, url)) return json({ error: "unauthorized" }, 401, req);
       const s = await store(env, "/latest");
-      if (!s) return json({ error: "no screenshot" }, 404);
+      if (!s) return json({ error: "no screenshot" }, 404, req);
       const bin = Uint8Array.from(atob(s.data), c => c.charCodeAt(0));
-      return new Response(bin, { headers: { "Content-Type": s.mime || "image/jpeg", "Cache-Control": "no-store", ...cors } });
+      return new Response(bin, { headers: { "Content-Type": s.mime || "image/jpeg", "Cache-Control": "no-store", ...corsFor(req) } });
     }
     if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) {
-      if (req.method !== "POST") return json({ error: "Use POST" }, 405);
-      if (!auth(req, env, url)) return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }, 401);
+      if (req.method === "DELETE") return new Response(null, { status: 200, headers: corsFor(req) });
+      if (req.method !== "POST") return json({ error: "Use POST" }, 405, req, { Allow: "POST, DELETE, OPTIONS" });
+      if (!auth(req, env, url)) return json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }, 401, req);
       const body = await req.json().catch(() => null);
-      if (!body) return json({ error: "Parse error" }, 400);
+      if (!body) return json({ error: "Parse error" }, 400, req);
       const msgs = Array.isArray(body) ? body : [body]; const out = [];
       for (const msg of msgs) {
         if (msg.id == null) continue;
         let result;
-        if (msg.method === "initialize") result = { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.0.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
+        if (msg.method === "initialize") result = { protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.1.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
         else if (msg.method === "ping") result = {};
         else if (msg.method === "tools/list") result = { tools: TOOLS };
         else if (msg.method === "tools/call") result = await call(env, msg.params?.name, msg.params?.arguments || {});
         else { out.push({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } }); continue; }
         out.push({ jsonrpc: "2.0", id: msg.id, result });
       }
-      return json(Array.isArray(body) ? out : out[0]);
+      if (!out.length) return new Response(null, { status: 202, headers: corsFor(req) }); // notifications only
+      const isInit = msgs.some(m => m.method === "initialize");
+      return json(Array.isArray(body) ? out : out[0], 200, req, isInit ? { "Mcp-Session-Id": crypto.randomUUID() } : {});
     }
-    return new Response("Not Found", { status: 404, headers: cors });
+    return new Response("Not Found", { status: 404, headers: corsFor(req) });
   }
 };
