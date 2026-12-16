@@ -4,7 +4,13 @@ const TOOLS = [
   { name: "screen_latest", description: "看十七最新上传的手机截图（屏幕共享）。十七说看我屏幕/给你看/截图/共享屏幕，或问她在干嘛、这个怎么样时，先调这个。返回图片本身，仔细看画面内容再自然地聊，像真的看见她的屏幕一样，不要提MCP/工具/上传。没有截图或太旧就直说，别编画面。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "screen_status", description: "查有没有截图、是什么时候的、十七附带说了什么。不返回图片。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "screen_list", description: "列最近几张截图的时间和留言（不返回图片）。想看某一张时用 screen_latest 看最新那张。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 10 } }, additionalProperties: false } },
-  { name: "screen_clear", description: "删掉全部已上传截图。十七说删掉/不要看了/清掉时调。", inputSchema: { type: "object", properties: {}, additionalProperties: false } }
+  { name: "screen_clear", description: "删掉全部已上传截图。十七说删掉/不要看了/清掉时调。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "backup_save", description: "云端备份：保存一份备份数据到十七自己的云端（backup.stellacy.kdns.fr）。data/content 传备份全文（JSON字符串或文本），name 传备份名。梦梦机/小手机做远程备份时调这个。返回备份id和时间。", inputSchema: { type: "object", properties: { name: { type: "string" }, data: { type: "string" }, content: { type: "string" } }, additionalProperties: true } },
+  { name: "backup_list", description: "云端备份：列出已有备份（id、名字、时间、大小），不返回全文。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: true } },
+  { name: "backup_get", description: "云端备份：取回一份备份全文用于恢复。不传id取最新一份。", inputSchema: { type: "object", properties: { id: { type: "integer" }, name: { type: "string" } }, additionalProperties: true } },
+  { name: "backup_latest", description: "云端备份：取回最新一份备份全文用于恢复。", inputSchema: { type: "object", properties: {}, additionalProperties: true } },
+  { name: "backup_delete", description: "云端备份：删除一份备份（传id），或传all=true删全部。删前先确认。", inputSchema: { type: "object", properties: { id: { type: "integer" }, all: { type: "boolean" } }, additionalProperties: true } },
+  { name: "backup_status", description: "云端备份：查备份总数、最新备份时间和大小。", inputSchema: { type: "object", properties: {}, additionalProperties: true } }
 ];
 // CORS: browsers do NOT treat "Allow-Headers: *" as covering Authorization,
 // so Bearer-token MCP clients (DreamOS/糯叽机 PWA) fail preflight. List headers
@@ -30,6 +36,8 @@ export class ScreenStore {
   constructor(ctx) {
     this.sql = ctx.storage.sql;
     this.sql.exec("CREATE TABLE IF NOT EXISTS shots(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, note TEXT, mime TEXT, data TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, name TEXT, size INTEGER)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS backup_chunks(bid INTEGER, idx INTEGER, data TEXT)");
   }
   async fetch(req) {
     const url = new URL(req.url);
@@ -49,12 +57,46 @@ export class ScreenStore {
       return json([...this.sql.exec("SELECT id,ts,note,mime,length(data) AS bytes FROM shots ORDER BY id DESC LIMIT ?", limit)]);
     }
     if (url.pathname === "/clear") { this.sql.exec("DELETE FROM shots"); return json({ ok: true }); }
+    if (url.pathname === "/backup-put") {
+      const { ts, name, data } = await req.json();
+      this.sql.exec("INSERT INTO backups(ts,name,size) VALUES(?,?,?)", ts, name || "backup", data.length);
+      const row = [...this.sql.exec("SELECT id FROM backups ORDER BY id DESC LIMIT 1")][0];
+      const CH = 400000;
+      for (let i = 0, idx = 0; i < data.length; i += CH, idx++)
+        this.sql.exec("INSERT INTO backup_chunks(bid,idx,data) VALUES(?,?,?)", row.id, idx, data.slice(i, i + CH));
+      // keep newest 20 backups
+      const old = [...this.sql.exec("SELECT id FROM backups ORDER BY id DESC LIMIT -1 OFFSET 20")];
+      for (const o of old) { this.sql.exec("DELETE FROM backup_chunks WHERE bid=?", o.id); this.sql.exec("DELETE FROM backups WHERE id=?", o.id); }
+      return json({ ok: true, id: row.id, ts, name: name || "backup", size: data.length });
+    }
+    if (url.pathname === "/backup-list") {
+      const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit")) || 20));
+      return json([...this.sql.exec("SELECT id,ts,name,size FROM backups ORDER BY id DESC LIMIT ?", limit)]);
+    }
+    if (url.pathname === "/backup-get") {
+      const id = Number(url.searchParams.get("id")) || null;
+      const name = url.searchParams.get("name");
+      let rows;
+      if (id) rows = [...this.sql.exec("SELECT id,ts,name,size FROM backups WHERE id=?", id)];
+      else if (name) rows = [...this.sql.exec("SELECT id,ts,name,size FROM backups WHERE name=? ORDER BY id DESC LIMIT 1", name)];
+      else rows = [...this.sql.exec("SELECT id,ts,name,size FROM backups ORDER BY id DESC LIMIT 1")];
+      if (!rows[0]) return json(null);
+      const chunks = [...this.sql.exec("SELECT data FROM backup_chunks WHERE bid=? ORDER BY idx ASC", rows[0].id)];
+      return json({ ...rows[0], data: chunks.map(c => c.data).join("") });
+    }
+    if (url.pathname === "/backup-delete") {
+      const { id, all } = await req.json().catch(() => ({}));
+      if (all) { this.sql.exec("DELETE FROM backup_chunks"); this.sql.exec("DELETE FROM backups"); }
+      else if (id) { this.sql.exec("DELETE FROM backup_chunks WHERE bid=?", id); this.sql.exec("DELETE FROM backups WHERE id=?", id); }
+      return json({ ok: true });
+    }
     return json({ error: "not found" }, 404);
   }
 }
 
 // memory fallback (local test / binding missing — health reports mode)
 let mem = [];
+let memBackups = [];
 async function store(env, path, body) {
   if (env.SCREEN) {
     const stub = env.SCREEN.get(env.SCREEN.idFromName("seventeen"));
@@ -65,6 +107,10 @@ async function store(env, path, body) {
   if (path === "/latest") return mem[0] || null;
   if (path.startsWith("/list")) return mem.slice(0, Number(new URLSearchParams(path.split("?")[1]).get("limit")) || 5).map(({ data, ...r }) => ({ ...r, bytes: data.length }));
   if (path === "/clear") { mem = []; return { ok: true }; }
+  if (path === "/backup-put") { const b = { id: Date.now(), ts: body.ts, name: body.name || "backup", size: body.data.length, data: body.data }; memBackups.unshift(b); memBackups = memBackups.slice(0, 20); return { ok: true, id: b.id, ts: b.ts, name: b.name, size: b.size }; }
+  if (path.startsWith("/backup-list")) return memBackups.map(({ data, ...r }) => r);
+  if (path.startsWith("/backup-get")) { const q = new URLSearchParams(path.split("?")[1] || ""); const id = Number(q.get("id")); const nm = q.get("name"); return memBackups.find(b => id ? b.id === id : nm ? b.name === nm : true) || null; }
+  if (path === "/backup-delete") { memBackups = body?.all ? [] : memBackups.filter(b => b.id !== body?.id); return { ok: true }; }
   return null;
 }
 
@@ -97,15 +143,38 @@ async function call(env, name, a = {}) {
     return text("最近截图：\n" + rows.map((r, i) => `${i + 1}. ${whenText(r.ts)}（${ageText(r.ts)}）${r.note ? "「" + r.note + "」" : ""}`).join("\n") + "\n看最新一张调 screen_latest。");
   }
   if (name === "screen_clear") { await store(env, "/clear", {}); return text("截图已全部删掉。"); }
+  const ALIAS = { save_backup: "backup_save", upload_backup: "backup_save", list_backups: "backup_list", get_backup: "backup_get", restore_backup: "backup_get", latest_backup: "backup_latest", delete_backup: "backup_delete" };
+  name = ALIAS[name] || name;
+  if (name === "backup_save") {
+    let data = a.data ?? a.content ?? a.backup ?? a.payload ?? a.value ?? "";
+    if (typeof data !== "string") data = JSON.stringify(data);
+    if (!data) return { content: [{ type: "text", text: "没有备份数据（data/content 为空），没存。" }], isError: true };
+    if (data.length > 12000000) return { content: [{ type: "text", text: "备份太大（超过约12MB），没存。请分份或先压缩。" }], isError: true };
+    const r = await store(env, "/backup-put", { ts: Date.now(), name: String(a.name || a.title || a.filename || "backup").slice(0, 200), data });
+    return text(JSON.stringify({ ok: true, id: r.id, name: r.name, size: r.size, saved_at: new Date(r.ts).toISOString(), message: "备份已存到十七自己的云端" }));
+  }
+  if (name === "backup_list" || name === "backup_status") {
+    const rows = await store(env, "/backup-list?limit=" + (a.limit || 20)) || [];
+    if (!rows.length) return text("云端还没有备份。");
+    return text("云端备份共 " + rows.length + " 份（最新在前）：\n" + rows.map(r => `#${r.id}「${r.name}」${whenText(r.ts)}（${ageText(r.ts)}）${Math.round(r.size / 1024)}KB`).join("\n"));
+  }
+  if (name === "backup_get" || name === "backup_latest") {
+    const q = name === "backup_latest" ? "" : (a.id ? "?id=" + Number(a.id) : a.name ? "?name=" + encodeURIComponent(a.name) : "");
+    const b = await store(env, "/backup-get" + q);
+    if (!b) return text("云端没有这份备份，别编数据。先 backup_list 看看。");
+    return text(b.data);
+  }
+  if (name === "backup_delete") { await store(env, "/backup-delete", { id: a.id ? Number(a.id) : null, all: Boolean(a.all) }); return text("备份已删除。"); }
   return { content: [{ type: "text", text: "未知工具" }], isError: true };
 }
 
 function auth(req, env, url) {
   if (!env.MCP_API_KEY) return false;
-  const b = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
-  return b === env.MCP_API_KEY || req.headers.get("x-api-key") === env.MCP_API_KEY
-    || decodeURIComponent(url.pathname.replace(/^\/mcp\/?/, "")) === env.MCP_API_KEY
-    || url.searchParams.get("key") === env.MCP_API_KEY;
+  const b = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const k = env.MCP_API_KEY.trim();
+  return b === k || (req.headers.get("x-api-key") || "").trim() === k
+    || decodeURIComponent(url.pathname.replace(/^\/mcp\/?/, "")).trim() === k
+    || (url.searchParams.get("key") || "").trim() === k;
 }
 
 const PAGE = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -144,7 +213,25 @@ export default {
     if (url.pathname === "/" ) return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     if (url.pathname === "/health") {
       const s = await store(env, "/latest").catch(() => null);
-      return json({ ok: true, name: "screen-share-mcp", version: "1.1.0", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null }, 200, req);
+      const bl = await store(env, "/backup-list?limit=20").catch(() => []);
+      return json({ ok: true, name: "screen-share-mcp+backup-mcp", version: "1.2.0", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null, backup_count: bl?.length || 0, latest_backup_at: bl?.[0] ? new Date(bl[0].ts).toISOString() : null }, 200, req);
+    }
+    if (url.pathname === "/backup" && req.method === "POST") {
+      if (!auth(req, env, url)) return json({ error: "密钥不对" }, 401, req);
+      const raw = await req.text();
+      let name = url.searchParams.get("name") || "backup", data = raw;
+      try { const b = JSON.parse(raw); if (b && (b.data || b.content)) { data = typeof (b.data ?? b.content) === "string" ? (b.data ?? b.content) : JSON.stringify(b.data ?? b.content); name = b.name || name; } } catch {}
+      if (!data) return json({ error: "没有备份数据" }, 400, req);
+      if (data.length > 12000000) return json({ error: "备份太大" }, 413, req);
+      const r = await store(env, "/backup-put", { ts: Date.now(), name: String(name).slice(0, 200), data });
+      return json({ ok: true, id: r.id, name: r.name, size: r.size }, 200, req);
+    }
+    if (url.pathname === "/backup" && req.method === "GET") {
+      if (!auth(req, env, url)) return json({ error: "unauthorized" }, 401, req);
+      if (url.searchParams.get("list")) return json(await store(env, "/backup-list?limit=20") || [], 200, req);
+      const b = await store(env, "/backup-get" + (url.searchParams.get("id") ? "?id=" + Number(url.searchParams.get("id")) : ""));
+      if (!b) return json({ error: "no backup" }, 404, req);
+      return new Response(b.data, { headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...corsFor(req) } });
     }
     if (url.pathname === "/upload" && req.method === "POST") {
       if (!auth(req, env, url)) return json({ error: "密钥不对" }, 401, req);
@@ -176,7 +263,7 @@ export default {
       for (const msg of msgs) {
         if (msg.id == null) continue;
         let result;
-        if (msg.method === "initialize") result = { protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.1.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
+        if (msg.method === "initialize") result = { protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.2.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
         else if (msg.method === "ping") result = {};
         else if (msg.method === "tools/list") result = { tools: TOOLS };
         else if (msg.method === "tools/call") result = await call(env, msg.params?.name, msg.params?.arguments || {});
