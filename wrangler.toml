@@ -1,0 +1,12 @@
+name = "screen-share-mcp"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SCREEN"
+class_name = "ScreenStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ScreenStore"]
