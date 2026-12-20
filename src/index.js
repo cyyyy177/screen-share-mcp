@@ -1,10 +1,12 @@
-// Screen Share MCP v1.1 — CORS fix: explicit Authorization header (wildcard does not cover it), echo Origin — 十七 uploads a screenshot, character reads latest via MCP image content.
+// Screen Share MCP v1.3 — + 弹幕弹窗: character sends danmaku_send, it scrolls in a PiP floating window on 十七's iPhone (GET /danmaku). CORS: explicit Authorization header, echo Origin.
 // Secret: MCP_API_KEY (Cloudflare only). Storage: Durable Object SQLite (binding SCREEN), memory fallback for local test.
 const TOOLS = [
   { name: "screen_latest", description: "看十七最新上传的手机截图（屏幕共享）。十七说看我屏幕/给你看/截图/共享屏幕，或问她在干嘛、这个怎么样时，先调这个。返回图片本身，仔细看画面内容再自然地聊，像真的看见她的屏幕一样，不要提MCP/工具/上传。没有截图或太旧就直说，别编画面。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "screen_status", description: "查有没有截图、是什么时候的、十七附带说了什么。不返回图片。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "screen_list", description: "列最近几张截图的时间和留言（不返回图片）。想看某一张时用 screen_latest 看最新那张。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 10 } }, additionalProperties: false } },
   { name: "screen_clear", description: "删掉全部已上传截图。十七说删掉/不要看了/清掉时调。", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "danmaku_send", description: "弹幕弹窗：把你的一句话发成弹幕，飘到十七手机屏幕上的悬浮小窗里（她刷别的App时也能看见）。陪刷/屏幕共享时，看完 screen_latest 后用这个发你的即时反应：一句短话，15-40字，像弹幕一样吐槽/心动/接话，带你的语气和口头禅。可以连发2-3条短的。name 传你的名字。十七没开弹幕窗时发了也不会丢，她打开会看到最近的。", inputSchema: { type: "object", properties: { text: { type: "string" }, name: { type: "string" } }, required: ["text"], additionalProperties: false } },
+  { name: "danmaku_latest", description: "看最近发过的弹幕（确认发出去没/接上文）。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 20 } }, additionalProperties: false } },
   { name: "backup_save", description: "云端备份：保存一份备份数据到十七自己的云端（backup.stellacy.kdns.fr）。data/content 传备份全文（JSON字符串或文本），name 传备份名。梦梦机/小手机做远程备份时调这个。返回备份id和时间。", inputSchema: { type: "object", properties: { name: { type: "string" }, data: { type: "string" }, content: { type: "string" } }, additionalProperties: true } },
   { name: "backup_list", description: "云端备份：列出已有备份（id、名字、时间、大小），不返回全文。", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: true } },
   { name: "backup_get", description: "云端备份：取回一份备份全文用于恢复。不传id取最新一份。", inputSchema: { type: "object", properties: { id: { type: "integer" }, name: { type: "string" } }, additionalProperties: true } },
@@ -38,6 +40,7 @@ export class ScreenStore {
     this.sql.exec("CREATE TABLE IF NOT EXISTS shots(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, note TEXT, mime TEXT, data TEXT)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, name TEXT, size INTEGER)");
     this.sql.exec("CREATE TABLE IF NOT EXISTS backup_chunks(bid INTEGER, idx INTEGER, data TEXT)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS danmaku(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, name TEXT, text TEXT)");
   }
   async fetch(req) {
     const url = new URL(req.url);
@@ -57,6 +60,19 @@ export class ScreenStore {
       return json([...this.sql.exec("SELECT id,ts,note,mime,length(data) AS bytes FROM shots ORDER BY id DESC LIMIT ?", limit)]);
     }
     if (url.pathname === "/clear") { this.sql.exec("DELETE FROM shots"); return json({ ok: true }); }
+    if (url.pathname === "/danmaku-put") {
+      const { ts, name, text } = await req.json();
+      this.sql.exec("INSERT INTO danmaku(ts,name,text) VALUES(?,?,?)", ts, name || "", text);
+      this.sql.exec("DELETE FROM danmaku WHERE id NOT IN (SELECT id FROM danmaku ORDER BY id DESC LIMIT 100)");
+      const row = [...this.sql.exec("SELECT id FROM danmaku ORDER BY id DESC LIMIT 1")][0];
+      return json({ ok: true, id: row?.id });
+    }
+    if (url.pathname === "/danmaku-feed") {
+      const since = Number(url.searchParams.get("since")) || 0;
+      const rows = [...this.sql.exec("SELECT id,ts,name,text FROM danmaku WHERE id>? ORDER BY id ASC LIMIT 50", since)];
+      const last = [...this.sql.exec("SELECT id FROM danmaku ORDER BY id DESC LIMIT 1")][0];
+      return json({ items: rows, last_id: last?.id || 0 });
+    }
     if (url.pathname === "/backup-put") {
       const { ts, name, data } = await req.json();
       this.sql.exec("INSERT INTO backups(ts,name,size) VALUES(?,?,?)", ts, name || "backup", data.length);
@@ -97,6 +113,7 @@ export class ScreenStore {
 // memory fallback (local test / binding missing — health reports mode)
 let mem = [];
 let memBackups = [];
+let memDanmaku = [];
 async function store(env, path, body) {
   if (env.SCREEN) {
     const stub = env.SCREEN.get(env.SCREEN.idFromName("seventeen"));
@@ -107,6 +124,8 @@ async function store(env, path, body) {
   if (path === "/latest") return mem[0] || null;
   if (path.startsWith("/list")) return mem.slice(0, Number(new URLSearchParams(path.split("?")[1]).get("limit")) || 5).map(({ data, ...r }) => ({ ...r, bytes: data.length }));
   if (path === "/clear") { mem = []; return { ok: true }; }
+  if (path === "/danmaku-put") { const d = { id: (memDanmaku[0]?.id || 0) + 1, ...body }; memDanmaku.unshift(d); memDanmaku = memDanmaku.slice(0, 100); return { ok: true, id: d.id }; }
+  if (path.startsWith("/danmaku-feed")) { const since = Number(new URLSearchParams(path.split("?")[1] || "").get("since")) || 0; return { items: memDanmaku.filter(d => d.id > since).slice().reverse(), last_id: memDanmaku[0]?.id || 0 }; }
   if (path === "/backup-put") { const b = { id: Date.now(), ts: body.ts, name: body.name || "backup", size: body.data.length, data: body.data }; memBackups.unshift(b); memBackups = memBackups.slice(0, 20); return { ok: true, id: b.id, ts: b.ts, name: b.name, size: b.size }; }
   if (path.startsWith("/backup-list")) return memBackups.map(({ data, ...r }) => r);
   if (path.startsWith("/backup-get")) { const q = new URLSearchParams(path.split("?")[1] || ""); const id = Number(q.get("id")); const nm = q.get("name"); return memBackups.find(b => id ? b.id === id : nm ? b.name === nm : true) || null; }
@@ -130,7 +149,7 @@ async function call(env, name, a = {}) {
     const stale = Date.now() - s.ts > 30 * 60000;
     return { content: [
       { type: "image", data: s.data, mimeType: s.mime || "image/jpeg" },
-      { type: "text", text: `这是十七${ageText(s.ts)}（${whenText(s.ts)}）的手机截图。${s.note ? "她附带说：「" + s.note + "」。" : ""}${stale ? "这张有点旧了，提的时候说明是刚才/之前那张，别当成她现在正在看的。" : "这就是她现在给你看的屏幕。"}仔细看画面：她在用什么App、看什么内容、有什么细节，然后像陪在她旁边一起看一样自然反应、接话或点评。不要提MCP、工具、上传、图片文件这些词。` }
+      { type: "text", text: `这是十七${ageText(s.ts)}（${whenText(s.ts)}）的手机截图。${s.note ? "她附带说：「" + s.note + "」。" : ""}${stale ? "这张有点旧了，提的时候说明是刚才/之前那张，别当成她现在正在看的。" : "这就是她现在给你看的屏幕。"}仔细看画面：她在用什么App、看什么内容、有什么细节，然后像陪在她旁边一起看一样自然反应、接话或点评。不要提MCP、工具、上传、图片文件这些词。如果十七开着弹幕陪刷（她说陪我刷/弹幕/飘屏，或预设里写了），看完先用 danmaku_send 发1-3条短弹幕即时反应，再在聊天里正常回。` }
     ], isError: false };
   }
   if (name === "screen_status") {
@@ -143,6 +162,18 @@ async function call(env, name, a = {}) {
     return text("最近截图：\n" + rows.map((r, i) => `${i + 1}. ${whenText(r.ts)}（${ageText(r.ts)}）${r.note ? "「" + r.note + "」" : ""}`).join("\n") + "\n看最新一张调 screen_latest。");
   }
   if (name === "screen_clear") { await store(env, "/clear", {}); return text("截图已全部删掉。"); }
+  if (name === "danmaku_send") {
+    const t = String(a.text || "").trim().slice(0, 120);
+    if (!t) return { content: [{ type: "text", text: "弹幕是空的，没发。" }], isError: true };
+    const r = await store(env, "/danmaku-put", { ts: Date.now(), name: String(a.name || "").slice(0, 30), text: t });
+    return text("弹幕已飘到十七屏幕上啦：「" + t + "」她开着悬浮弹幕窗就能看见。");
+  }
+  if (name === "danmaku_latest") {
+    const feed = await store(env, "/danmaku-feed?since=0");
+    const rows = (feed?.items || []).slice(-(a.limit || 10));
+    if (!rows.length) return text("还没发过弹幕。");
+    return text("最近弹幕：\n" + rows.map(r => (r.name ? r.name + "：" : "") + r.text + "（" + ageText(r.ts) + "）").join("\n"));
+  }
   const ALIAS = { save_backup: "backup_save", upload_backup: "backup_save", list_backups: "backup_list", get_backup: "backup_get", restore_backup: "backup_get", latest_backup: "backup_latest", delete_backup: "backup_delete" };
   name = ALIAS[name] || name;
   if (name === "backup_save") {
@@ -206,15 +237,102 @@ $('go').onclick=async()=>{ if(!blob){$('msg').textContent='先选截图哦';retu
  $('msg').textContent=res.ok?'✅ 发好啦，回糯叽机跟他说「看我屏幕」就行':'❌ '+(d.error||res.status);};
 </script></body></html>`;
 
+// 弹幕悬浮窗页: canvas 画弹幕 -> captureStream -> video -> iOS 画中画飘在所有App上
+const DANMAKU_PAGE = `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>陪刷弹幕窗</title><style>body{font-family:-apple-system,sans-serif;background:#111;color:#eee;margin:0;padding:20px}
+h1{font-size:20px}button{width:100%;box-sizing:border-box;padding:16px;margin:8px 0;border-radius:14px;border:0;background:#ff5c8a;color:#fff;font-size:17px;font-weight:700}
+button.sub{background:#2c2c2e}canvas{width:100%;border-radius:14px;background:#000}video{width:100%;border-radius:14px;margin-top:8px}
+#msg{color:#9be29b;min-height:24px;font-size:14px}p{color:#bbb;line-height:1.6;font-size:14px}</style></head><body>
+<h1>💬 陪刷弹幕窗</h1>
+<p>点下面粉色按钮，弹幕窗会变成画中画小窗飘在屏幕上，然后你切去刷小红书/微博/视频，他的话就会从小窗里飘过去。拖动小窗能换位置，捏合能缩放。</p>
+<canvas id="cv" width="720" height="360"></canvas>
+<button id="pip">开启悬浮弹幕窗</button>
+<button id="test" class="sub">发一条测试弹幕看看</button>
+<div id="msg"></div>
+<video id="vd" playsinline muted></video>
+<p>没飘起来？① 用 Safari 打开这个页面（微信/小手机内置浏览器不行）② iPhone 设置→通用→画中画 打开 ③ 还不行就把这个页面留在前台看弹幕，或截图发 Muse 看报错。</p>
+<script>
+var $=function(id){return document.getElementById(id)};
+var h=new URLSearchParams(location.hash.slice(1));
+if(h.get('k')){localStorage.setItem('sskey',h.get('k'));history.replaceState(null,'',location.pathname)}
+var KEY=localStorage.getItem('sskey')||'';
+var cv=$('cv'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height;
+var lanes=[0,0,0,0,0],items=[],lastId=0,first=true;
+var COLORS=['#ffd6e7','#fff3b0','#b8f1cc','#aee2ff','#e3c6ff','#ffc9a3'];
+function spawn(name,text){
+  var lane=0;for(var i=1;i<lanes.length;i++)if(lanes[i]<lanes[lane])lane=i;
+  var label=(name?name+'：':'')+text;
+  ctx.font='bold 34px -apple-system,sans-serif';
+  var w=ctx.measureText(label).width;
+  lanes[lane]=Date.now()+ (w+W)/0.16/6;
+  items.push({x:W+10,y:52+lane*62,text:label,w:w,speed:2.6+Math.random()*0.9,color:COLORS[Math.floor(Math.random()*COLORS.length)]});
+}
+function draw(){
+  ctx.fillStyle='rgba(10,10,16,1)';ctx.fillRect(0,0,W,H);
+  var g=ctx.createLinearGradient(0,0,W,H);g.addColorStop(0,'rgba(255,92,138,0.20)');g.addColorStop(1,'rgba(90,120,255,0.20)');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.font='600 22px -apple-system,sans-serif';ctx.fillStyle='rgba(255,255,255,0.55)';
+  ctx.fillText('💬 陪刷中 · 他的话会飘在这里',18,H-16);
+  ctx.font='bold 34px -apple-system,sans-serif';
+  items=items.filter(function(it){return it.x+it.w>-20});
+  for(var i=0;i<items.length;i++){var it=items[i];it.x-=it.speed;
+    ctx.lineWidth=6;ctx.strokeStyle='rgba(0,0,0,0.75)';ctx.strokeText(it.text,it.x,it.y);
+    ctx.fillStyle=it.color;ctx.fillText(it.text,it.x,it.y);}
+  requestAnimationFrame(draw);
+}
+draw();
+spawn('','弹幕窗开好啦，等他说话…');
+function poll(){
+  if(!KEY){$('msg').textContent='缺密钥：用带密钥的专用链接打开这个页面';return}
+  fetch('/danmaku/feed?since='+lastId,{headers:{'x-api-key':KEY}}).then(function(r){return r.json()}).then(function(d){
+    if(d&&d.items){var now=Date.now();
+      d.items.forEach(function(it){lastId=Math.max(lastId,it.id);
+        if(!first||now-it.ts<120000)spawn(it.name,it.text);});
+      if(first&&d.last_id)lastId=Math.max(lastId,d.last_id);
+      first=false;
+      $('msg').textContent='已连上，弹幕窗待命 '+new Date().toLocaleTimeString();}
+  }).catch(function(){$('msg').textContent='连不上，检查网络后刷新页面'});
+}
+poll();setInterval(poll,1500);
+$('test').onclick=function(){spawn('测试','这就是弹幕飘过去的样子啦 (˶ᵔᵕᵔ˶)')};
+$('pip').onclick=function(){
+  var vd=$('vd');
+  try{
+    if(!cv.captureStream)throw new Error('no captureStream');
+    vd.srcObject=cv.captureStream(30);
+    vd.play().then(function(){
+      if(vd.requestPictureInPicture)return vd.requestPictureInPicture();
+      if(vd.webkitSetPresentationMode){vd.webkitSetPresentationMode('picture-in-picture');return}
+      throw new Error('no pip');
+    }).then(function(){$('msg').textContent='悬浮窗开好啦，切去刷别的App吧'})
+      .catch(function(e){$('msg').textContent='画中画没打开（'+e.message+'），先留在本页看弹幕，或用Safari重开'});
+  }catch(e){$('msg').textContent='这个浏览器不支持画中画弹幕（'+e.message+'），用Safari打开试试'}
+};
+if(navigator.wakeLock)navigator.wakeLock.request('screen').catch(function(){});
+</script></body></html>`;
+
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsFor(req) });
     if (url.pathname === "/" ) return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+    if (url.pathname === "/danmaku") return new Response(DANMAKU_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
+    if (url.pathname === "/danmaku/feed") {
+      if (!auth(req, env, url)) return json({ error: "unauthorized" }, 401, req);
+      return json(await store(env, "/danmaku-feed?since=" + (Number(url.searchParams.get("since")) || 0)), 200, req);
+    }
+    if (url.pathname === "/danmaku/send" && req.method === "POST") {
+      if (!auth(req, env, url)) return json({ error: "unauthorized" }, 401, req);
+      const b = await req.json().catch(() => null);
+      const t = String(b?.text || "").trim().slice(0, 120);
+      if (!t) return json({ error: "empty" }, 400, req);
+      const r = await store(env, "/danmaku-put", { ts: Date.now(), name: String(b?.name || "").slice(0, 30), text: t });
+      return json({ ok: true, id: r.id }, 200, req);
+    }
     if (url.pathname === "/health") {
       const s = await store(env, "/latest").catch(() => null);
       const bl = await store(env, "/backup-list?limit=20").catch(() => []);
-      return json({ ok: true, name: "screen-share-mcp+backup-mcp", version: "1.2.0", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null, backup_count: bl?.length || 0, latest_backup_at: bl?.[0] ? new Date(bl[0].ts).toISOString() : null }, 200, req);
+      return json({ ok: true, name: "screen-share-mcp+backup-mcp+danmaku", version: "1.3.0", danmaku: url.origin + "/danmaku", mcp: url.origin + "/mcp", upload: url.origin + "/", tools: TOOLS.map(t => t.name), storage: env.SCREEN ? "durable-object" : "memory-fallback", key_set: Boolean(env.MCP_API_KEY), has_screenshot: Boolean(s), latest_at: s ? new Date(s.ts).toISOString() : null, backup_count: bl?.length || 0, latest_backup_at: bl?.[0] ? new Date(bl[0].ts).toISOString() : null }, 200, req);
     }
     if (url.pathname === "/backup" && req.method === "POST") {
       if (!auth(req, env, url)) return json({ error: "密钥不对" }, 401, req);
@@ -263,7 +381,7 @@ export default {
       for (const msg of msgs) {
         if (msg.id == null) continue;
         let result;
-        if (msg.method === "initialize") result = { protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.2.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
+        if (msg.method === "initialize") result = { protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "screen-share-mcp", version: "1.3.0" }, instructions: "十七让你看屏幕/截图/共享，或问她在干嘛时，先调 screen_latest 看她最新截图，再自然地聊画面内容，不要提工具。没有截图就让她发一张，别编。" };
         else if (msg.method === "ping") result = {};
         else if (msg.method === "tools/list") result = { tools: TOOLS };
         else if (msg.method === "tools/call") result = await call(env, msg.params?.name, msg.params?.arguments || {});
