@@ -315,6 +315,16 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: corsFor(req) });
+    if (url.pathname === "/fish/v1/tts" && req.method === "POST") {
+      // Fish Audio relay for pipi-phone on mainland ECS (direct api.fish.audio unreachable there).
+      // Caller's own Fish key in Authorization; nothing stored.
+      const headers = new Headers();
+      for (const n of ["authorization", "content-type", "accept", "model"]) { const v = req.headers.get(n); if (v) headers.set(n, v); }
+      if (!headers.get("authorization")) return json({ error: "missing fish key" }, 401, req);
+      const res = await fetch("https://api.fish.audio/v1/tts", { method: "POST", headers, body: await req.arrayBuffer() });
+      const out = new Headers(res.headers); Object.entries(corsFor(req)).forEach(([k, v]) => out.set(k, v));
+      return new Response(res.body, { status: res.status, headers: out });
+    }
     if (url.pathname === "/" ) return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
     if (url.pathname === "/danmaku") return new Response(DANMAKU_PAGE, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } });
     if (url.pathname === "/danmaku/feed") {
